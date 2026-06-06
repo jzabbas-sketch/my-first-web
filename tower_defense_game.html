@@ -1,0 +1,355 @@
+
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#0a0a0f}
+#g{display:flex;flex-direction:column;align-items:center;padding:12px 0;font-family:'Courier New',monospace;background:#0a0a0f;min-height:600px}
+#hud{display:flex;gap:16px;align-items:center;margin-bottom:10px;flex-wrap:wrap;justify-content:center}
+.stat{background:#111827;border:1px solid #1e3a5f;border-radius:6px;padding:5px 12px;font-size:13px;color:#7dd3fc}
+.stat span{color:#fff;font-weight:700}
+#canvas{border:1px solid #1e3a5f;border-radius:4px;cursor:crosshair;display:block}
+#toolbar{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;justify-content:center}
+.tbtn{background:#111827;border:1px solid #374151;border-radius:6px;padding:6px 12px;font-size:12px;color:#9ca3af;cursor:pointer;transition:all .15s;font-family:'Courier New',monospace}
+.tbtn:hover{border-color:#7dd3fc;color:#7dd3fc}
+.tbtn.active{background:#1e3a5f;border-color:#7dd3fc;color:#7dd3fc}
+.tbtn.sell{border-color:#ef4444;color:#ef4444}
+.tbtn.sell:hover,.tbtn.sell.active{background:#3b0a0a;border-color:#ef4444;color:#f87171}
+#msg{font-size:12px;color:#6b7280;margin-top:6px;min-height:16px}
+#wavebtn{background:#064e3b;border:1px solid #059669;border-radius:6px;padding:6px 16px;font-size:13px;color:#6ee7b7;cursor:pointer;font-family:'Courier New',monospace}
+#wavebtn:hover{background:#065f46}
+</style>
+<h2 class="sr-only">Tower Defense game — place towers on the grid to stop enemy waves from reaching the base.</h2>
+<div id="g">
+  <div id="hud">
+    <div class="stat">💰 <span id="hgold">150</span></div>
+    <div class="stat">❤️ <span id="hlives">20</span></div>
+    <div class="stat">🌊 Wave <span id="hwave">0</span></div>
+    <div class="stat">⚡ Score <span id="hscore">0</span></div>
+    <button id="wavebtn">Start Wave</button>
+  </div>
+  <canvas id="canvas" width="560" height="420"></canvas>
+  <div id="toolbar">
+    <button class="tbtn active" id="btnG" onclick="selectTower('gun')">🔫 Gun $50</button>
+    <button class="tbtn" id="btnS" onclick="selectTower('sniper')">🎯 Sniper $80</button>
+    <button class="tbtn" id="btnF" onclick="selectTower('freeze')">❄️ Freeze $70</button>
+    <button class="tbtn" id="btnB" onclick="selectTower('bomb')">💣 Bomb $100</button>
+    <button class="tbtn sell" id="btnSell" onclick="selectTower('sell')">💸 Sell</button>
+  </div>
+  <div id="msg">Click grid to place tower • Hover to preview</div>
+</div>
+<script>
+const cv=document.getElementById('canvas'),ctx=cv.getContext('2d');
+const COLS=14,ROWS=10,CS=40;
+let gold=150,lives=20,wave=0,score=0,running=false,spawnTimer=0,spawnCount=0,spawnMax=0;
+let selectedTower='gun',hovCell=null,gameOver=false,waveComplete=true;
+
+const TOWER_DEF={
+  gun:{cost:50,range:2.5,dmg:10,rate:40,color:'#7dd3fc',label:'G',sell:25},
+  sniper:{cost:80,range:5,dmg:35,rate:80,color:'#a78bfa',label:'S',sell:40},
+  freeze:{cost:70,range:2,dmg:3,rate:30,color:'#93c5fd',label:'F',sell:35,slow:0.4},
+  bomb:{cost:100,range:1.8,dmg:60,rate:120,color:'#fbbf24',label:'B',sell:50,splash:1.2}
+};
+
+const PATH_CELLS=[
+  [0,5],[1,5],[2,5],[2,4],[2,3],[3,3],[4,3],[5,3],[5,4],[5,5],[5,6],[5,7],
+  [6,7],[7,7],[8,7],[8,6],[8,5],[8,4],[8,3],[9,3],[10,3],[11,3],[11,4],[11,5],
+  [11,6],[11,7],[11,8],[12,8],[13,8]
+];
+const PATH_SET=new Set(PATH_CELLS.map(([c,r])=>r*COLS+c));
+const grid=Array.from({length:ROWS},()=>Array(COLS).fill(null));
+
+let towers=[],enemies=[],bullets=[],particles=[];
+
+function pathSet(c,r){return PATH_SET.has(r*COLS+c);}
+function isStart(c,r){return c===0&&r===5;}
+function isEnd(c,r){return c===13&&r===8;}
+
+function pathPos(t){
+  const i=Math.floor(t),f=t-i;
+  if(i>=PATH_CELLS.length-1){return{x:PATH_CELLS[PATH_CELLS.length-1][0]*CS+CS/2,y:PATH_CELLS[PATH_CELLS.length-1][1]*CS+CS/2,done:true};}
+  const [c0,r0]=PATH_CELLS[i],[c1,r1]=PATH_CELLS[i+1];
+  return{x:(c0+f*(c1-c0))*CS+CS/2,y:(r0+f*(r1-r0))*CS+CS/2,done:false};
+}
+
+let eid=0;
+function spawnEnemy(){
+  const hp=Math.floor(40+wave*25+(wave>5?wave*10:0));
+  const spd=0.015+wave*0.002;
+  enemies.push({id:eid++,t:0,hp,maxhp:hp,spd,slow:1,slowTimer:0,color:wave<3?'#f87171':wave<6?'#fb923c':wave<10?'#a78bfa':'#f472b6'});
+}
+
+function selectTower(t){
+  selectedTower=t;
+  document.querySelectorAll('.tbtn').forEach(b=>b.classList.remove('active'));
+  const map={gun:'btnG',sniper:'btnS',freeze:'btnF',bomb:'btnB',sell:'btnSell'};
+  document.getElementById(map[t])?.classList.add('active');
+}
+
+cv.addEventListener('mousemove',e=>{
+  const r=cv.getBoundingClientRect();
+  const mx=e.clientX-r.left,my=e.clientY-r.top;
+  hovCell=[Math.floor(mx/CS),Math.floor(my/CS)];
+});
+cv.addEventListener('mouseleave',()=>{hovCell=null;});
+cv.addEventListener('click',e=>{
+  if(gameOver)return;
+  const r=cv.getBoundingClientRect();
+  const col=Math.floor((e.clientX-r.left)/CS),row=Math.floor((e.clientY-r.top)/CS);
+  if(col<0||col>=COLS||row<0||row>=ROWS)return;
+  if(selectedTower==='sell'){
+    if(grid[row][col]){
+      const tw=grid[row][col];
+      gold+=TOWER_DEF[tw.type].sell;
+      towers=towers.filter(t=>t!==tw);
+      grid[row][col]=null;
+      setMsg('Tower sold!');
+      updateHUD();
+    } return;
+  }
+  if(pathSet(col,row)){setMsg('Cannot build on path!');return;}
+  if(grid[row][col]){setMsg('Cell occupied!');return;}
+  const def=TOWER_DEF[selectedTower];
+  if(gold<def.cost){setMsg('Not enough gold!');return;}
+  gold-=def.cost;
+  const tw={type:selectedTower,col,row,cooldown:0,...def,x:col*CS+CS/2,y:row*CS+CS/2};
+  towers.push(tw);
+  grid[row][col]=tw;
+  updateHUD();
+  setMsg('');
+});
+
+document.getElementById('wavebtn').addEventListener('click',()=>{
+  if(gameOver||running)return;
+  wave++;
+  spawnMax=5+wave*3;
+  spawnCount=0;
+  spawnTimer=0;
+  running=true;
+  waveComplete=false;
+  document.getElementById('hwave').textContent=wave;
+  document.getElementById('wavebtn').disabled=true;
+  setMsg(`Wave ${wave} incoming!`);
+});
+
+function updateHUD(){
+  document.getElementById('hgold').textContent=gold;
+  document.getElementById('hlives').textContent=lives;
+  document.getElementById('hscore').textContent=score;
+}
+function setMsg(t){document.getElementById('msg').textContent=t;}
+
+let bid=0;
+function towerShoot(tw){
+  if(tw.cooldown>0){tw.cooldown--;return;}
+  let target=null,bestT=Infinity;
+  for(const e of enemies){
+    const dx=e.px-tw.x,dy=e.py-tw.y;
+    const dist=Math.sqrt(dx*dx+dy*dy)/(CS*tw.range);
+    if(dist<1&&e.t<bestT){bestT=e.t;target=e;}
+  }
+  if(!target)return;
+  tw.cooldown=tw.rate;
+  bullets.push({id:bid++,x:tw.x,y:tw.y,tx:target.px,ty:target.py,tid:target.id,
+    spd:6,dmg:tw.dmg,color:tw.color,type:tw.type,splash:tw.splash||0,
+    slow:tw.slow||0,range:tw.range*CS});
+}
+
+function moveBullets(){
+  for(const b of bullets){
+    const dx=b.tx-b.x,dy=b.ty-b.y,d=Math.sqrt(dx*dx+dy*dy);
+    if(d<b.spd+2){
+      if(b.type==='bomb'){
+        for(const e of enemies){
+          const ex=e.px-b.tx,ey=e.py-b.ty;
+          if(Math.sqrt(ex*ex+ey*ey)<b.range*0.6){hitEnemy(e,b);}
+        }
+        for(let i=0;i<8;i++)particles.push({x:b.tx,y:b.ty,vx:(Math.random()-0.5)*4,vy:(Math.random()-0.5)*4,life:20,color:b.color});
+      } else {
+        const e=enemies.find(x=>x.id===b.tid);
+        if(e)hitEnemy(e,b);
+      }
+      b.done=true;
+    } else {
+      b.x+=dx/d*b.spd;b.y+=dy/d*b.spd;
+      const e=enemies.find(x=>x.id===b.tid);
+      if(e){b.tx=e.px;b.ty=e.py;}
+    }
+  }
+  bullets=bullets.filter(b=>!b.done);
+}
+
+function hitEnemy(e,b){
+  e.hp-=b.dmg;
+  if(b.slow&&b.slow>0){e.slow=b.slow;e.slowTimer=60;}
+  for(let i=0;i<3;i++)particles.push({x:e.px,y:e.py,vx:(Math.random()-0.5)*3,vy:(Math.random()-0.5)*3,life:12,color:b.color});
+  if(e.hp<=0){
+    score+=10+wave*2;
+    gold+=8+wave;
+    updateHUD();
+    e.dead=true;
+  }
+}
+
+function drawGrid(){
+  ctx.clearRect(0,0,560,420);
+  ctx.fillStyle='#0a0a0f';
+  ctx.fillRect(0,0,560,420);
+  for(let r=0;r<ROWS;r++){
+    for(let c=0;c<COLS;c++){
+      if(pathSet(c,r)){
+        ctx.fillStyle=isStart(c,r)?'#064e3b':isEnd(c,r)?'#7f1d1d':'#1a1a2e';
+        ctx.fillRect(c*CS,r*CS,CS,CS);
+        ctx.strokeStyle='#1e2a3a';
+        ctx.strokeRect(c*CS+0.5,r*CS+0.5,CS-1,CS-1);
+      } else {
+        ctx.fillStyle='#0f172a';
+        ctx.fillRect(c*CS,r*CS,CS,CS);
+        ctx.strokeStyle='#1e293b';
+        ctx.strokeRect(c*CS+0.5,r*CS+0.5,CS-1,CS-1);
+      }
+    }
+  }
+  // path arrows
+  ctx.fillStyle='#2a4a6a';ctx.font='10px monospace';ctx.textAlign='center';ctx.textBaseline='middle';
+  // start/end markers
+  ctx.fillStyle='#059669';ctx.font='bold 11px monospace';
+  ctx.fillText('IN',0*CS+CS/2,5*CS+CS/2);
+  ctx.fillStyle='#ef4444';
+  ctx.fillText('OUT',13*CS+CS/2,8*CS+CS/2);
+}
+
+function drawTowers(){
+  for(const tw of towers){
+    const x=tw.col*CS,y=tw.row*CS,def=TOWER_DEF[tw.type];
+    ctx.fillStyle='#111827';
+    ctx.fillRect(x+3,y+3,CS-6,CS-6);
+    ctx.strokeStyle=def.color;ctx.lineWidth=1.5;
+    ctx.strokeRect(x+3,y+3,CS-6,CS-6);
+    ctx.fillStyle=def.color;ctx.font='bold 13px monospace';
+    ctx.textAlign='center';ctx.textBaseline='middle';
+    ctx.fillText(def.label,x+CS/2,y+CS/2);
+    ctx.lineWidth=1;
+  }
+}
+
+function drawHover(){
+  if(!hovCell)return;
+  const [c,r]=hovCell;
+  if(c<0||c>=COLS||r<0||r>=ROWS)return;
+  if(selectedTower==='sell'){
+    if(grid[r][c]){
+      ctx.strokeStyle='#ef4444';ctx.lineWidth=2;
+      ctx.strokeRect(c*CS+1,r*CS+1,CS-2,CS-2);ctx.lineWidth=1;
+    }
+    return;
+  }
+  if(pathSet(c,r)||grid[r][c])return;
+  const def=TOWER_DEF[selectedTower];
+  ctx.fillStyle='rgba(125,211,252,0.08)';
+  ctx.fillRect(c*CS,r*CS,CS,CS);
+  ctx.strokeStyle=def.color;ctx.lineWidth=1.5;ctx.setLineDash([3,3]);
+  ctx.strokeRect(c*CS+1,r*CS+1,CS-2,CS-2);
+  ctx.setLineDash([]);
+  ctx.strokeStyle=def.color+'44';ctx.lineWidth=1;
+  ctx.beginPath();
+  ctx.arc(c*CS+CS/2,r*CS+CS/2,def.range*CS,0,Math.PI*2);
+  ctx.stroke();ctx.lineWidth=1;
+}
+
+function drawEnemies(){
+  for(const e of enemies){
+    if(!e.px)continue;
+    const hp=e.hp/e.maxhp;
+    ctx.beginPath();
+    ctx.arc(e.px,e.py,8,0,Math.PI*2);
+    ctx.fillStyle=e.slow<1?'#93c5fd':e.color;
+    ctx.fill();
+    ctx.strokeStyle='#fff2';ctx.lineWidth=1;ctx.stroke();
+    ctx.fillStyle='#ef4444';
+    ctx.fillRect(e.px-10,e.py-13,20,3);
+    ctx.fillStyle='#4ade80';
+    ctx.fillRect(e.px-10,e.py-13,20*hp,3);
+  }
+}
+
+function drawBullets(){
+  for(const b of bullets){
+    ctx.beginPath();
+    if(b.type==='bomb'){
+      ctx.arc(b.x,b.y,4,0,Math.PI*2);
+      ctx.fillStyle=b.color;ctx.fill();
+    } else {
+      ctx.arc(b.x,b.y,3,0,Math.PI*2);
+      ctx.fillStyle=b.color;ctx.fill();
+    }
+  }
+}
+
+function drawParticles(){
+  for(const p of particles){
+    ctx.beginPath();ctx.arc(p.x,p.y,2,0,Math.PI*2);
+    ctx.fillStyle=p.color+(Math.floor(p.life/20*255)).toString(16).padStart(2,'0');
+    ctx.fill();
+  }
+}
+
+function drawGameOver(){
+  ctx.fillStyle='rgba(0,0,0,0.75)';
+  ctx.fillRect(0,0,560,420);
+  ctx.fillStyle='#ef4444';ctx.font='bold 36px monospace';
+  ctx.textAlign='center';ctx.textBaseline='middle';
+  ctx.fillText('GAME OVER',280,190);
+  ctx.fillStyle='#9ca3af';ctx.font='16px monospace';
+  ctx.fillText('Score: '+score,280,230);
+  ctx.fillStyle='#7dd3fc';ctx.font='14px monospace';
+  ctx.fillText('Reload page to restart',280,260);
+}
+
+function loop(){
+  drawGrid();
+  drawTowers();
+  drawHover();
+  if(gameOver){drawEnemies();drawBullets();drawParticles();drawGameOver();return;}
+
+  if(running){
+    spawnTimer++;
+    const interval=Math.max(30,80-wave*3);
+    if(spawnTimer>=interval&&spawnCount<spawnMax){
+      spawnEnemy();spawnCount++;spawnTimer=0;
+    }
+  }
+
+  for(const e of enemies){
+    if(e.slowTimer>0){e.slowTimer--;} else {e.slow=1;}
+    const eff=e.spd*e.slow;
+    e.t+=eff;
+    const pos=pathPos(e.t);
+    e.px=pos.x;e.py=pos.y;
+    if(pos.done){
+      e.dead=true;lives--;updateHUD();
+      if(lives<=0){gameOver=true;setMsg('GAME OVER');}
+    }
+  }
+  enemies=enemies.filter(e=>!e.dead);
+
+  if(running&&enemies.length===0&&spawnCount>=spawnMax){
+    running=false;waveComplete=true;
+    const bonus=30+wave*10;gold+=bonus;updateHUD();
+    setMsg(`Wave ${wave} cleared! +${bonus} bonus gold`);
+    document.getElementById('wavebtn').disabled=false;
+  }
+
+  for(const tw of towers){towerShoot(tw);}
+  moveBullets();
+
+  for(const p of particles){p.x+=p.vx;p.y+=p.vy;p.life--;}
+  particles=particles.filter(p=>p.life>0);
+
+  drawEnemies();
+  drawBullets();
+  drawParticles();
+  requestAnimationFrame(loop);
+}
+
+updateHUD();
+requestAnimationFrame(loop);
+</script>
